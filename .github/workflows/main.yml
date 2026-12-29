@@ -1,0 +1,880 @@
+name: CALCU v39.48.5 - Android Debug Build Hardening
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: calcu-v39.48.5-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, test and smoke test / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      # Keep required CI on currently supported Linux and Windows hosted runners.
+      # macos-15 was queue-blocking the final APK artifact job in the observed run.
+      max-parallel: 2
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Locate CALCU project root (working tree or committed ZIP)
+        id: locate
+        shell: python
+        run: |
+          import os
+          import re
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+          excluded = {'.git', '.venv', '.tox', '.mypy_cache', '.pytest_cache',
+                      'node_modules', 'build', 'dist', 'target', 'CMakeFiles',
+                      '.calcu-ci-source'}
+          required_files = (
+              'CMakeLists.txt', 'scripts/validate_config.py', 'src/main.cpp',
+              'tests/core_tests.cpp', 'include/ArenaAllocator.hpp',
+              'include/ExpressionCache.hpp', 'include/SIMDEngine.hpp',
+              'config/settings.yaml', 'config/menu.yaml', 'config/themes.yaml', 'config/tools.yaml',
+              'calcu-settings-v23-complete.yaml',
+              'CALCU-v23-Production-Polished.yaml',
+              'android/settings.gradle', 'android/build.gradle', 'android/app/build.gradle',
+              'android/app/src/main/AndroidManifest.xml',
+              'android/app/src/main/java/com/calcu/v23/MainActivity.java',
+              'android/app/src/main/java/com/calcu/v23/ExpressionEvaluator.java',
+              'android/app/src/main/java/com/calcu/v23/ToolsActivity.java',
+              'android/app/src/main/java/com/calcu/v23/ToolCalculatorEngine.java',
+              'android/app/src/main/java/com/calcu/v23/ExpressionEditorModel.java',
+              'android/app/src/main/java/com/calcu/v23/ResultFormatter.java',
+              'android/app/src/test/java/com/calcu/v23/ExpressionEditorModelTest.java',
+              'android/app/src/test/java/com/calcu/v23/ExpressionEvaluatorTest.java',
+              'android/app/src/test/java/com/calcu/v23/ResultFormatterTest.java',
+              'android/app/src/test/java/com/calcu/v23/ToolCalculatorEngineTest.java',
+              'scripts/validate_video_41852_contract.py',
+              'scripts/validate_android_jvm_suite.py',
+              'scripts/validate_android_dialog_import.py',
+              'scripts/validate_currency_picker_contract.py', 'scripts/validate_options_navigation_contract.py',
+              'scripts/validate_screenshot_picker_polish.py',
+              'scripts/validate_full_tool_suite_polish.py',
+          )
+
+          def is_project_root(path: Path) -> bool:
+              if not all((path / item).is_file() for item in required_files):
+                  return False
+              cmake = (path / 'CMakeLists.txt').read_text(encoding='utf-8')
+              return all((
+                  re.search(r'(?m)^\s*project\s*\(\s*CALCU_Digital_Calculator\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_app\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_core_tests\b', cmake),
+              ))
+
+          def find_roots(start: Path):
+              found = []
+              for current, dirs, _ in os.walk(start, topdown=True, followlinks=False):
+                  current_path = Path(current)
+                  dirs[:] = [d for d in dirs if d not in excluded
+                             and not d.startswith('build-')
+                             and not (current_path / d).is_symlink()]
+                  if not (current_path / 'CMakeLists.txt').is_file():
+                      continue
+                  candidate = current_path.resolve(strict=True)
+                  if candidate.is_relative_to(workspace) and is_project_root(candidate):
+                      found.append(candidate)
+              return found
+
+          matches = find_roots(workspace)
+          extracted_archives = []
+          if not matches:
+              # Accept any committed ZIP name. The archive is validated by its
+              # complete CALCU project structure after safe extraction; filenames
+              # alone are not a reliable source of truth.
+              archive_paths = sorted(
+                  p for p in workspace.rglob('*')
+                  if p.is_file() and p.suffix.lower() == '.zip'
+                  and not p.is_symlink()
+                  and not any(part in excluded for part in p.relative_to(workspace).parts)
+              )
+              extraction_base = workspace / '.calcu-ci-source'
+              extraction_base.mkdir(exist_ok=True)
+              for index, archive in enumerate(archive_paths):
+                  destination = extraction_base / f'archive-{index:03d}'
+                  destination.mkdir(parents=True, exist_ok=True)
+                  try:
+                      with zipfile.ZipFile(archive) as bundle:
+                          infos = bundle.infolist()
+                          if len(infos) > 10000 or sum(i.file_size for i in infos) > 250 * 1024 * 1024:
+                              raise ValueError('archive exceeds safe extraction limits')
+                          for info in infos:
+                              member = PurePosixPath(info.filename)
+                              if member.is_absolute() or '..' in member.parts:
+                                  raise ValueError(f'unsafe archive path: {info.filename}')
+                              mode = info.external_attr >> 16
+                              if stat.S_ISLNK(mode):
+                                  raise ValueError(f'symlink entry is not allowed: {info.filename}')
+                          bundle.extractall(destination)
+                      extracted_archives.append(archive.relative_to(workspace).as_posix())
+                  except (zipfile.BadZipFile, OSError, ValueError) as error:
+                      raise SystemExit(f'Cannot safely inspect source archive {archive}: {error}')
+              matches = find_roots(extraction_base)
+
+          if len(matches) != 1:
+              rendered = [p.relative_to(workspace).as_posix() for p in matches]
+              archives = extracted_archives or ['none found in the checked-out repository workspace']
+              raise SystemExit(
+                  'Expected exactly one complete CALCU v23 project root. '
+                  f'Found {len(matches)} candidate(s): {rendered}. '
+                  f'Inspected source ZIP archive(s): {archives}. '
+                  'Commit the extracted complete project folder OR one supported complete CALCU source ZIP (original v23 or latest clean v39.48.5 delivery). '
+                  'A valid root must contain CMakeLists.txt, src/, include/, tests/, config/, '
+                  'and scripts/validate_config.py. This delivery uses src/ and include/ '
+                  '(not source/ and headers/). If no ZIP is listed, commit the extracted '
+                  'project contents to the repository; uploading only this YAML is not enough. '
+                  'requirements-dev.txt is optional and is installed from the detected root.'
+              )
+
+          relative = matches[0].relative_to(workspace).as_posix()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as output:
+              output.write(f'project_dir={relative}\n')
+          print(f'Verified CALCU v23 project root: {relative}')
+          if extracted_archives:
+              print('Project source was safely extracted from: ' + ', '.join(extracted_archives))
+
+      - name: Install validation dependencies when manifest exists
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          python -c "import pathlib,subprocess,sys; p=pathlib.Path('requirements-dev.txt'); subprocess.check_call([sys.executable,'-m','pip','install','--disable-pip-version-check','-r',str(p)]) if p.is_file() else print('No requirements-dev.txt; no Python packages to install.')"
+
+      - name: Validate configuration and workflow
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_config.py
+
+      - name: Validate Android UI source contracts
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_android_ui.py
+
+      - name: Validate bounded searchable currency picker
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_currency_picker_contract.py
+
+      - name: Validate alphabetical options and secondary navigation polish
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_options_navigation_contract.py
+
+      - name: Validate screenshot-driven picker and converter polish
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_screenshot_picker_polish.py
+
+      - name: Validate all 16 tools and secondary-page behavior polish
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_full_tool_suite_polish.py
+
+      - name: Validate GST video result behavior
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_gst_video_contract.py
+
+      - name: Validate all calculator tools against reference video
+        if: runner.os == 'Linux'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_tools_video_contract.py
+
+      - name: Show toolchain versions
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: |
+          cmake --version
+          python --version
+
+      - name: Configure Release build
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON
+          -DCALCU_WARNINGS_AS_ERRORS=ON
+
+      - name: Build Release targets
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: cmake --build build --config Release --parallel
+
+      # With --test-dir, CTest writes the relative JUnit filename inside that build directory.
+      - name: Run functional and concurrency tests
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: ctest --test-dir build --build-config Release --output-on-failure --no-tests=error --output-junit test-results.xml
+
+      - name: Smoke test (Linux/macOS)
+        if: runner.os != 'Windows'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: ./build/calcu_app
+
+      - name: Smoke test (Windows)
+        if: runner.os == 'Windows'
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: pwsh
+        run: .\build\Release\calcu_app.exe
+
+
+
+  sanitizers:
+    name: AddressSanitizer and UndefinedBehaviorSanitizer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Locate CALCU project root (working tree or committed ZIP)
+        id: locate
+        shell: python
+        run: |
+          import os
+          import re
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+          excluded = {'.git', '.venv', '.tox', '.mypy_cache', '.pytest_cache',
+                      'node_modules', 'build', 'dist', 'target', 'CMakeFiles',
+                      '.calcu-ci-source'}
+          required_files = (
+              'CMakeLists.txt', 'scripts/validate_config.py', 'src/main.cpp',
+              'tests/core_tests.cpp', 'include/ArenaAllocator.hpp',
+              'include/ExpressionCache.hpp', 'include/SIMDEngine.hpp',
+              'config/settings.yaml', 'config/menu.yaml', 'config/themes.yaml', 'config/tools.yaml',
+              'calcu-settings-v23-complete.yaml',
+              'CALCU-v23-Production-Polished.yaml',
+              'android/settings.gradle', 'android/build.gradle', 'android/app/build.gradle',
+              'android/app/src/main/AndroidManifest.xml',
+              'android/app/src/main/java/com/calcu/v23/MainActivity.java',
+              'android/app/src/main/java/com/calcu/v23/ExpressionEvaluator.java',
+              'android/app/src/main/java/com/calcu/v23/ToolsActivity.java',
+              'android/app/src/main/java/com/calcu/v23/ToolCalculatorEngine.java',
+              'android/app/src/main/java/com/calcu/v23/ExpressionEditorModel.java',
+              'android/app/src/main/java/com/calcu/v23/ResultFormatter.java',
+              'android/app/src/test/java/com/calcu/v23/ExpressionEditorModelTest.java',
+              'android/app/src/test/java/com/calcu/v23/ExpressionEvaluatorTest.java',
+              'android/app/src/test/java/com/calcu/v23/ResultFormatterTest.java',
+              'android/app/src/test/java/com/calcu/v23/ToolCalculatorEngineTest.java',
+              'scripts/validate_video_41852_contract.py',
+              'scripts/validate_android_jvm_suite.py',
+              'scripts/validate_currency_picker_contract.py', 'scripts/validate_options_navigation_contract.py',
+              'scripts/validate_screenshot_picker_polish.py',
+          )
+
+          def is_project_root(path: Path) -> bool:
+              if not all((path / item).is_file() for item in required_files):
+                  return False
+              cmake = (path / 'CMakeLists.txt').read_text(encoding='utf-8')
+              return all((
+                  re.search(r'(?m)^\s*project\s*\(\s*CALCU_Digital_Calculator\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_app\b', cmake),
+                  re.search(r'(?is)\badd_executable\s*\(\s*calcu_core_tests\b', cmake),
+              ))
+
+          def find_roots(start: Path):
+              found = []
+              for current, dirs, _ in os.walk(start, topdown=True, followlinks=False):
+                  current_path = Path(current)
+                  dirs[:] = [d for d in dirs if d not in excluded
+                             and not d.startswith('build-')
+                             and not (current_path / d).is_symlink()]
+                  if not (current_path / 'CMakeLists.txt').is_file():
+                      continue
+                  candidate = current_path.resolve(strict=True)
+                  if candidate.is_relative_to(workspace) and is_project_root(candidate):
+                      found.append(candidate)
+              return found
+
+          matches = find_roots(workspace)
+          extracted_archives = []
+          if not matches:
+              # Accept any committed ZIP name. The archive is validated by its
+              # complete CALCU project structure after safe extraction; filenames
+              # alone are not a reliable source of truth.
+              archive_paths = sorted(
+                  p for p in workspace.rglob('*')
+                  if p.is_file() and p.suffix.lower() == '.zip'
+                  and not p.is_symlink()
+                  and not any(part in excluded for part in p.relative_to(workspace).parts)
+              )
+              extraction_base = workspace / '.calcu-ci-source'
+              extraction_base.mkdir(exist_ok=True)
+              for index, archive in enumerate(archive_paths):
+                  destination = extraction_base / f'archive-{index:03d}'
+                  destination.mkdir(parents=True, exist_ok=True)
+                  try:
+                      with zipfile.ZipFile(archive) as bundle:
+                          infos = bundle.infolist()
+                          if len(infos) > 10000 or sum(i.file_size for i in infos) > 250 * 1024 * 1024:
+                              raise ValueError('archive exceeds safe extraction limits')
+                          for info in infos:
+                              member = PurePosixPath(info.filename)
+                              if member.is_absolute() or '..' in member.parts:
+                                  raise ValueError(f'unsafe archive path: {info.filename}')
+                              mode = info.external_attr >> 16
+                              if stat.S_ISLNK(mode):
+                                  raise ValueError(f'symlink entry is not allowed: {info.filename}')
+                          bundle.extractall(destination)
+                      extracted_archives.append(archive.relative_to(workspace).as_posix())
+                  except (zipfile.BadZipFile, OSError, ValueError) as error:
+                      raise SystemExit(f'Cannot safely inspect source archive {archive}: {error}')
+              matches = find_roots(extraction_base)
+
+          if len(matches) != 1:
+              rendered = [p.relative_to(workspace).as_posix() for p in matches]
+              archives = extracted_archives or ['none found in the checked-out repository workspace']
+              raise SystemExit(
+                  'Expected exactly one complete CALCU v23 project root. '
+                  f'Found {len(matches)} candidate(s): {rendered}. '
+                  f'Inspected source ZIP archive(s): {archives}. '
+                  'Commit the extracted complete project folder OR one supported complete CALCU source ZIP (original v23 or latest clean v39.48.5 delivery). '
+                  'A valid root must contain CMakeLists.txt, src/, include/, tests/, config/, '
+                  'and scripts/validate_config.py. This delivery uses src/ and include/ '
+                  '(not source/ and headers/). If no ZIP is listed, commit the extracted '
+                  'project contents to the repository; uploading only this YAML is not enough. '
+                  'requirements-dev.txt is optional and is installed from the detected root.'
+              )
+
+          relative = matches[0].relative_to(workspace).as_posix()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as output:
+              output.write(f'project_dir={relative}\n')
+          print(f'Verified CALCU v23 project root: {relative}')
+          if extracted_archives:
+              print('Project source was safely extracted from: ' + ', '.join(extracted_archives))
+
+      - name: Install validation dependencies when manifest exists
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          python -c "import pathlib,subprocess,sys; p=pathlib.Path('requirements-dev.txt'); subprocess.check_call([sys.executable,'-m','pip','install','--disable-pip-version-check','-r',str(p)]) if p.is_file() else print('No requirements-dev.txt; no Python packages to install.')"
+
+      - name: Validate configuration and workflow
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python scripts/validate_config.py
+
+      - name: Configure Debug sanitizer build
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: >-
+          cmake -S . -B build-sanitizers
+          -DCMAKE_BUILD_TYPE=Debug
+          -DBUILD_TESTING=ON
+          -DCALCU_ENABLE_SANITIZERS=ON
+          -DCALCU_WARNINGS_AS_ERRORS=ON
+
+      - name: Build sanitizer targets
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: cmake --build build-sanitizers --parallel
+
+      # With --test-dir, CTest writes test-results.xml inside build-sanitizers/.
+      - name: Run ASan/UBSan tests
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build-sanitizers --output-on-failure --no-tests=error --output-junit test-results.xml
+
+
+
+  source-package:
+    name: Build and publish one complete delivery artifact
+    needs: [build-and-test, sanitizers]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Locate and package complete CALCU source
+        id: locate
+        shell: python
+        run: |
+          import json
+          import os
+          import shutil
+          import stat
+          import zipfile
+          from pathlib import Path, PurePosixPath
+
+          workspace = Path(os.environ['GITHUB_WORKSPACE']).resolve(strict=True)
+          required = (
+              'CMakeLists.txt', 'src/main.cpp', 'tests/core_tests.cpp', 'scripts/validate_android_ui.py', 'scripts/validate_currency_picker_contract.py', 'scripts/validate_options_navigation_contract.py',
+              'scripts/validate_screenshot_picker_polish.py',
+              'include/ArenaAllocator.hpp', 'include/ExpressionCache.hpp',
+              'include/SIMDEngine.hpp', 'scripts/validate_config.py',
+              'config/settings.yaml', 'config/menu.yaml', 'config/themes.yaml', 'config/tools.yaml',
+              'android/settings.gradle', 'android/build.gradle', 'android/app/build.gradle',
+              'android/app/src/main/AndroidManifest.xml',
+              'android/app/src/main/java/com/calcu/v23/MainActivity.java',
+              'android/app/src/main/java/com/calcu/v23/ExpressionEvaluator.java',
+              'android/app/src/main/java/com/calcu/v23/ToolsActivity.java',
+              'android/app/src/main/java/com/calcu/v23/ToolCalculatorEngine.java',
+              'android/app/src/main/java/com/calcu/v23/ExpressionEditorModel.java',
+              'android/app/src/main/java/com/calcu/v23/ResultFormatter.java',
+              'android/app/src/test/java/com/calcu/v23/ExpressionEditorModelTest.java',
+              'android/app/src/test/java/com/calcu/v23/ExpressionEvaluatorTest.java',
+              'android/app/src/test/java/com/calcu/v23/ResultFormatterTest.java',
+              'android/app/src/test/java/com/calcu/v23/ToolCalculatorEngineTest.java',
+              'scripts/validate_video_41852_contract.py',
+              'scripts/validate_android_jvm_suite.py',
+              'scripts/validate_currency_picker_contract.py', 'scripts/validate_options_navigation_contract.py',
+              'scripts/validate_screenshot_picker_polish.py',
+          )
+          excluded = {'.git', 'build', 'build-sanitizers', 'artifact-staging',
+                      '.calcu-ci-source', '__pycache__', '.venv', 'node_modules'}
+
+          def valid(root):
+              return all((root / item).is_file() for item in required)
+
+          def find(start):
+              roots = []
+              for current, dirs, _ in os.walk(start, followlinks=False):
+                  base = Path(current)
+                  dirs[:] = [d for d in dirs if d not in excluded and not (base / d).is_symlink()]
+                  if (base / 'CMakeLists.txt').is_file() and valid(base):
+                      roots.append(base.resolve())
+              return roots
+
+          roots = find(workspace)
+          if not roots:
+              archives = [p for p in workspace.rglob('*.zip')
+                          if not any(part in excluded for part in p.relative_to(workspace).parts)
+                          and p.is_file() and not p.is_symlink()
+                          ]
+              extracted = workspace / '.calcu-ci-source-package'
+              extracted.mkdir(exist_ok=True)
+              for index, archive in enumerate(archives):
+                  dest = extracted / f'archive-{index:03d}'
+                  dest.mkdir(exist_ok=True)
+                  with zipfile.ZipFile(archive) as zf:
+                      infos = zf.infolist()
+                      if len(infos) > 10000 or sum(i.file_size for i in infos) > 250 * 1024 * 1024:
+                          raise SystemExit(f'Unsafe/oversized archive: {archive.name}')
+                      for info in infos:
+                          member = PurePosixPath(info.filename)
+                          mode = info.external_attr >> 16
+                          if member.is_absolute() or '..' in member.parts or stat.S_ISLNK(mode):
+                              raise SystemExit(f'Unsafe ZIP member: {info.filename}')
+                      zf.extractall(dest)
+              roots = find(extracted)
+
+          if len(roots) != 1:
+              raise SystemExit(f'Expected one complete CALCU source root for packaging; found {len(roots)}: {[str(x) for x in roots]}')
+
+          root = roots[0]
+          relative_root = root.relative_to(workspace).as_posix()
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8', newline='\n') as output:
+              output.write(f'project_dir={relative_root}\n')
+          stage = workspace / 'calcu-v39.48.5.5-source-package'
+          if stage.exists():
+              shutil.rmtree(stage)
+          stage.mkdir()
+          archive_path = stage / 'calcu-v39-source.zip'
+          with zipfile.ZipFile(archive_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=8) as zf:
+              for path in sorted(root.rglob('*')):
+                  if not path.is_file() or any(part in excluded for part in path.relative_to(root).parts):
+                      continue
+                  zf.write(path, Path('calcu-digital-cpp') / path.relative_to(root))
+
+          manifest = {
+              'project': 'CALCU v39.48.5 video UI repair + C++20 core',
+              'source_bundle': archive_path.name,
+              'android_build': 'android/app/build.gradle; Gradle assembleDebug; Java 17; compileSdk 35; minSdk 23',
+              'commit': os.environ.get('GITHUB_SHA', ''),
+              'run_id': os.environ.get('GITHUB_RUN_ID', ''),
+              'desktop_artifacts': 'Linux Release executable and test executable are included in the single delivery artifact; Windows is CI-verified. macOS is intentionally not a required runner because the hosted macos-15 queue blocked final artifact delivery.',
+              'android_apk': 'delivery/android/CALCU-v39-debug.apk (installable debug APK; built by Gradle assembleDebug).' 
+          }
+          (stage / 'artifact-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+          (stage / 'ANDROID_APK_STATUS.txt').write_text(
+              'Installable Android debug APK is built in the packaging job and included under delivery/android/.\n',
+              encoding='utf-8')
+          print(f'Prepared source artifact: {archive_path} ({archive_path.stat().st_size} bytes)')
+
+      - name: Build Linux release and sanitizer payloads for the single delivery artifact
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-delivery-release -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DCALCU_WARNINGS_AS_ERRORS=ON
+          cmake --build build-delivery-release --parallel
+          ctest --test-dir build-delivery-release --output-on-failure --no-tests=error --output-junit test-results.xml
+          ./build-delivery-release/calcu_app
+
+          cmake -S . -B build-delivery-sanitizers -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON -DCALCU_ENABLE_SANITIZERS=ON -DCALCU_WARNINGS_AS_ERRORS=ON
+          cmake --build build-delivery-sanitizers --parallel
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-delivery-sanitizers --output-on-failure --no-tests=error --output-junit test-results.xml
+
+          delivery="$GITHUB_WORKSPACE/calcu-v39.48.5.5-source-package/delivery"
+          mkdir -p "$delivery/linux" "$delivery/sanitizers"
+          cp build-delivery-release/calcu_app build-delivery-release/calcu_core_tests build-delivery-release/test-results.xml "$delivery/linux/"
+          cp build-delivery-sanitizers/calcu_app build-delivery-sanitizers/calcu_core_tests build-delivery-sanitizers/test-results.xml "$delivery/sanitizers/"
+          cp config/settings.yaml config/menu.yaml config/themes.yaml config/tools.yaml "$delivery/linux/"
+          python - <<'PYMETA'
+          import json, os
+          from pathlib import Path
+          base=Path(os.environ['GITHUB_WORKSPACE'])/'calcu-v39.48.5.5-source-package'/'delivery'
+          manifest={
+            'project':'CALCU v39.48.5 video UI repair + C++20 core',
+            'artifact_layout':{'linux':'Release executable, test executable, JUnit report, runtime YAML configs',
+                               'sanitizers':'ASan/UBSan debug executables and JUnit report',
+                               'source':'calcu-v39-source.zip'},
+            'commit':os.environ.get('GITHUB_SHA',''),
+            'run_id':os.environ.get('GITHUB_RUN_ID',''),
+            'android_apk':'delivery/android/CALCU-v39-debug.apk (installable debug-signed APK; generated by Gradle assembleDebug).'
+          }
+          (base/'artifact-manifest.json').write_text(json.dumps(manifest,indent=2)+'\n',encoding='utf-8')
+          (base/'ANDROID_APK_STATUS.txt').write_text(
+            'Installable Android debug APK: delivery/android/CALCU-v39-debug.apk\n'
+            'Built with Gradle assembleDebug and verified with apksigner. Debug signing is intended for direct testing; configure a private release keystore for Play Store distribution.\n',encoding='utf-8')
+          PYMETA
+
+      - name: Set up Java for Android build
+        uses: actions/setup-java@dded0888837ed1f317902acf8a20df0ad188d165 # v5.0.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: '8.9'
+
+      - name: Prepare Android SDK and Gradle diagnostic directory
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ci-logs
+
+      - name: Install Android SDK platform and build tools
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort | tail -n 1 || true)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "Android sdkmanager not found. SDK_ROOT=$SDK_ROOT" | tee build/ci-logs/sdk-install.log >&2
+            exit 1
+          fi
+          # Normalize SDK environment once so sdkmanager, apksigner and aapt
+          # all use the same SDK installation even when the runner PATH differs.
+          SDKMANAGER_REAL="$(readlink -f "$SDKMANAGER")"
+          if [[ "$SDKMANAGER_REAL" == */cmdline-tools/*/bin/sdkmanager ]]; then
+            DETECTED_ROOT="$(cd "$(dirname "$SDKMANAGER_REAL")/../../.." && pwd)"
+            if [[ -d "$DETECTED_ROOT/platforms" || -d "$DETECTED_ROOT/cmdline-tools" ]]; then
+              SDK_ROOT="$DETECTED_ROOT"
+            fi
+          fi
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "SDK_ROOT=$SDK_ROOT" | tee build/ci-logs/sdk-install.log
+          echo "SDKMANAGER=$SDKMANAGER_REAL" | tee -a build/ci-logs/sdk-install.log
+          set +e
+          yes | "$SDKMANAGER_REAL" --sdk_root="$SDK_ROOT" --licenses 2>&1 | tee -a build/ci-logs/sdk-install.log
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          license_status="${statuses[1]:-1}"
+          if [[ "$license_status" -ne 0 ]]; then
+            echo "Android SDK license acceptance failed (sdkmanager exit $license_status)." | tee -a build/ci-logs/sdk-install.log >&2
+            exit "$license_status"
+          fi
+          "$SDKMANAGER_REAL" --sdk_root="$SDK_ROOT" --install "platforms;android-35" "build-tools;35.0.0" 2>&1 | tee -a build/ci-logs/sdk-install.log
+          test -s "$SDK_ROOT/platforms/android-35/android.jar" || { echo 'android-35/android.jar missing after SDK installation.' >&2; exit 1; }
+          test -x "$SDK_ROOT/build-tools/35.0.0/apksigner" || { echo 'apksigner missing after SDK installation.' >&2; exit 1; }
+          test -x "$SDK_ROOT/build-tools/35.0.0/aapt" || { echo 'aapt missing after SDK installation.' >&2; exit 1; }
+
+      - name: Validate Android menu, settings, theme and cursor UI contract
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_android_ui.py
+
+      - name: Validate bounded searchable currency picker
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_currency_picker_contract.py
+
+      - name: Validate alphabetical options and secondary navigation polish
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_options_navigation_contract.py
+
+      - name: Validate Android Gradle CI diagnostics contract
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_gradle_ci.py
+
+      - name: Validate Android JVM test suite before Gradle
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_android_jvm_suite.py
+
+      - name: Validate Android Dialog imports before compilation
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_android_dialog_import.py
+
+      - name: Validate video-observed theme and currency display regressions
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        run: python3 scripts/validate_video_41852_contract.py
+
+      - name: Prepare Android Gradle diagnostics
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/ci-logs
+          {
+            echo "=== Java ==="
+            java -version 2>&1
+            echo "=== Gradle ==="
+            gradle --version
+            echo "=== Android SDK ==="
+            echo "ANDROID_HOME=${ANDROID_HOME:-<unset>}"
+            echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-<unset>}"
+            echo "=== SDK packages ==="
+            ls -ld "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/platforms/android-35" \
+                   "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools/35.0.0"
+          } 2>&1 | tee build/ci-logs/environment.log
+
+      - name: Compile Android debug Java sources
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --warning-mode=all --stacktrace \
+            :app:compileDebugJavaWithJavac 2>&1 | tee build/ci-logs/compileDebugJavaWithJavac.log
+
+      - name: Run Android JVM unit tests
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --warning-mode=all --stacktrace \
+            :app:testDebugUnitTest 2>&1 | tee build/ci-logs/testDebugUnitTest.log
+
+      - name: Assemble installable CALCU Android debug APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --no-parallel --max-workers=2 --no-configuration-cache --console=plain --warning-mode=all --stacktrace \
+            :app:assembleDebug 2>&1 | tee build/ci-logs/assembleDebug.log
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK" || { echo "APK output missing: $APK" >&2; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/calcu-v39.48.5.5-source-package/delivery/android"
+          cp "$APK" "$GITHUB_WORKSPACE/calcu-v39.48.5.5-source-package/delivery/android/CALCU-v39-debug.apk"
+          APKSIGNER="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools/35.0.0/apksigner"
+          test -x "$APKSIGNER" || { echo 'apksigner not found.' >&2; exit 1; }
+          "$APKSIGNER" verify --verbose "$GITHUB_WORKSPACE/calcu-v39.48.5.5-source-package/delivery/android/CALCU-v39-debug.apk"
+          AAPT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools/35.0.0/aapt"
+          test -x "$AAPT" || { echo 'aapt not found.' >&2; exit 1; }
+          BADGING="$($AAPT dump badging "$GITHUB_WORKSPACE/calcu-v39.48.5.5-source-package/delivery/android/CALCU-v39-debug.apk")"
+          printf '%s\n' "$BADGING" | grep -F "package: name='com.calcu.v23.debug'" >/dev/null || {
+            echo 'APK package ID does not match com.calcu.v23.debug.' >&2; exit 1;
+          }
+          printf '%s\n' "$BADGING" | grep -F "sdkVersion:'23'" >/dev/null || {
+            echo 'APK minimum SDK is not 23.' >&2; exit 1;
+          }
+          # Derive the expected APK identity from Gradle instead of duplicating
+          # a stale version string in CI. The debug variant appends versionNameSuffix.
+          GRADLE_FILE="app/build.gradle"
+          EXPECTED_VERSION_CODE="$(sed -nE "s/^[[:space:]]*versionCode[[:space:]]+([0-9]+).*/\1/p" "$GRADLE_FILE" | head -n1)"
+          EXPECTED_VERSION_NAME="$(sed -nE "s/^[[:space:]]*versionName[[:space:]]+'([^']+)'.*/\1/p" "$GRADLE_FILE" | head -n1)"
+          DEBUG_VERSION_SUFFIX="$(sed -nE "s/^[[:space:]]*versionNameSuffix[[:space:]]+'([^']+)'.*/\1/p" "$GRADLE_FILE" | head -n1)"
+          test -n "$EXPECTED_VERSION_CODE" && test -n "$EXPECTED_VERSION_NAME" || {
+            echo 'Could not read versionCode/versionName from android/app/build.gradle.' >&2; exit 1;
+          }
+          EXPECTED_DEBUG_VERSION_NAME="${EXPECTED_VERSION_NAME}${DEBUG_VERSION_SUFFIX}"
+          PACKAGE_LINE="$(printf '%s\n' "$BADGING" | grep '^package:' || true)"
+          case "$PACKAGE_LINE" in
+            *"versionCode='${EXPECTED_VERSION_CODE}'"*"versionName='${EXPECTED_DEBUG_VERSION_NAME}'"*) ;;
+            *)
+              echo "APK version metadata mismatch. Expected debug variant: versionCode=${EXPECTED_VERSION_CODE}, versionName=${EXPECTED_DEBUG_VERSION_NAME}." >&2
+              printf 'Actual AAPT package metadata: %s\n' "$PACKAGE_LINE" >&2
+              exit 1
+              ;;
+          esac
+          echo "APK metadata verified from Gradle: versionCode=${EXPECTED_VERSION_CODE}, versionName=${EXPECTED_DEBUG_VERSION_NAME} (debug variant)."
+          ls -lh "$GITHUB_WORKSPACE/calcu-v39.48.5.5-source-package/delivery/android/CALCU-v39-debug.apk"
+
+      - name: Verify complete delivery contents
+        shell: python
+        run: |
+          from pathlib import Path
+          root=Path('calcu-v39.48.5.5-source-package')
+          required=[
+            root/'calcu-v39-source.zip', root/'artifact-manifest.json', root/'ANDROID_APK_STATUS.txt',
+            root/'delivery/linux/calcu_app', root/'delivery/linux/calcu_core_tests', root/'delivery/linux/test-results.xml',
+            root/'delivery/sanitizers/calcu_app', root/'delivery/sanitizers/calcu_core_tests', root/'delivery/sanitizers/test-results.xml',
+            root/'delivery/android/CALCU-v39-debug.apk',
+          ]
+          missing=[str(p) for p in required if not p.is_file()]
+          if missing:
+            raise SystemExit('Refusing to publish incomplete single delivery artifact; missing: '+', '.join(missing))
+          apk = root/'delivery/android/CALCU-v39-debug.apk'
+          if apk.stat().st_size < 10000:
+            raise SystemExit(f'Refusing to publish suspiciously small APK ({apk.stat().st_size} bytes).')
+          import hashlib, json
+          manifest_path = root/'artifact-manifest.json'
+          manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+          manifest['android_apk'] = {
+              'path': 'delivery/android/CALCU-v39-debug.apk',
+              'package': 'com.calcu.v23.debug',
+              'variant': 'debug',
+              'size_bytes': apk.stat().st_size,
+              'sha256': hashlib.sha256(apk.read_bytes()).hexdigest(),
+              'verification': 'apksigner verify --verbose; Gradle testDebugUnitTest and assembleDebug passed'
+          }
+          manifest_path.write_text(json.dumps(manifest, indent=2)+'\n', encoding='utf-8')
+          (root/'ANDROID_APK_STATUS.txt').write_text(
+              'Installable Android debug APK: delivery/android/CALCU-v39-debug.apk\n'
+              f"Package: {manifest['android_apk']['package']}\n"
+              f"Size: {manifest['android_apk']['size_bytes']} bytes\n"
+              f"SHA-256: {manifest['android_apk']['sha256']}\n"
+              'Verification: Gradle JVM tests, assembleDebug, and apksigner verification passed.\n'
+              'Debug signing is for testing; Play Store distribution requires a private release keystore.\n',
+              encoding='utf-8')
+          print(f'Verified installable Android debug APK ({apk.stat().st_size} bytes) and all delivery contents.')
+
+      - name: Upload the single complete delivery artifact
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        with:
+          name: calcu-v39.48.5.5-complete-delivery-${{ github.run_number }}-${{ github.run_attempt }}
+          path: calcu-v39.48.5.5-source-package/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
+
+      - name: Publish first Android Gradle failure context
+        if: always() && steps.locate.outputs.project_dir != ''
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+
+          log_dir = Path("build/ci-logs")
+          names = ("sdk-install.log", "environment.log", "compileDebugJavaWithJavac.log", "testDebugUnitTest.log", "assembleDebug.log")
+          markers = (
+              "What went wrong:", "Execution failed for task", "A problem occurred",
+              "Caused by:", "FAILURE: Build failed", "Could not resolve",
+              "Could not find", "Compilation error", " error:", "Exception",
+              "FAILED", "There were failing tests", "AssertionError", "ComparisonFailure"
+          )
+          summary = ["## Android Gradle failure diagnostics", ""]
+          any_log = False
+          for name in names:
+              path = log_dir / name
+              if not path.is_file():
+                  continue
+              any_log = True
+              lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+              hits = [i for i, line in enumerate(lines)
+                      if any(marker.lower() in line.lower() for marker in markers)]
+              summary += [f"### {name} ({len(lines)} lines)", ""]
+              if hits:
+                  windows = []
+                  for hit in hits:
+                      start, end = max(0, hit - 8), min(len(lines), hit + 28)
+                      if windows and start <= windows[-1][1] + 2:
+                          windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+                      else:
+                          windows.append((start, end))
+                  for start, end in windows:
+                      summary += ["```text", *lines[start:end], "```", ""]
+              else:
+                  summary += ["No known failure marker. Last 80 lines:", "", "```text",
+                              *lines[-80:], "```", ""]
+          if not any_log:
+              summary += ["No Android Gradle log was created; inspect SDK setup and earlier steps.", ""]
+          content = "\n".join(summary) + "\n"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(content)
+          print(content)
+
+      - name: Summarize Android JVM test failures
+        if: always() && steps.locate.outputs.project_dir != ''
+        working-directory: ${{ steps.locate.outputs.project_dir }}/android
+        shell: python
+        run: |
+          from pathlib import Path
+          import os
+          import xml.etree.ElementTree as ET
+
+          root = Path('app/build/test-results/testDebugUnitTest')
+          summary = ['## Android JVM unit-test report', '']
+          xml_files = sorted(root.glob('TEST-*.xml')) if root.is_dir() else []
+          if not xml_files:
+              summary += ['No JUnit XML report was generated. Inspect `build/ci-logs/testDebugUnitTest.log` and the SDK/setup steps.', '']
+          else:
+              total = failures = errors = skipped = 0
+              details = []
+              for path in xml_files:
+                  try:
+                      tree = ET.parse(path)
+                  except ET.ParseError as exc:
+                      details.append(f'{path.name}: invalid XML: {exc}')
+                      continue
+                  for suite in tree.iter('testsuite'):
+                      total += int(suite.attrib.get('tests', '0'))
+                      failures += int(suite.attrib.get('failures', '0'))
+                      errors += int(suite.attrib.get('errors', '0'))
+                      skipped += int(suite.attrib.get('skipped', '0'))
+                  for case in tree.iter('testcase'):
+                      issue = case.find('failure') or case.find('error')
+                      if issue is not None:
+                          details.append(f"{case.attrib.get('classname', '')}.{case.attrib.get('name', '')}: {issue.attrib.get('message', issue.text or 'failure')}")
+              summary += [f'- Tests: {total}', f'- Failures: {failures}', f'- Errors: {errors}', f'- Skipped: {skipped}', '']
+              if details:
+                  summary += ['### Failing test cases', '', *[f'- {line}' for line in details], '']
+              else:
+                  summary += ['No failing test cases were recorded in the JUnit XML.', '']
+          content = '\n'.join(summary) + '\n'
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as handle:
+              handle.write(content)
+          print(content)
+
+      - name: Upload Android Gradle diagnostics (including failed runs)
+        if: always() && steps.locate.outputs.project_dir != ''
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.2
+        with:
+          name: calcu-v39.48.5.5-android-gradle-diagnostics-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.locate.outputs.project_dir }}/android/build/ci-logs/
+            ${{ steps.locate.outputs.project_dir }}/android/app/build/test-results/testDebugUnitTest/
+            ${{ steps.locate.outputs.project_dir }}/android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 14
+
